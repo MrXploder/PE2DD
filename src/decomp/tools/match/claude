@@ -508,7 +508,7 @@ python3 "$ROOT/tools/match/archive_giveup.py" --restore --func "$FUNC_STEM" --sc
 ln -sfn "${CLAUDE_DIR}/"* "$created_dir/"
 rm -f "$created_dir/CLAUDE.md" "$created_dir/AGENTS.md"
 {
-    sed "s/\\\$functionName/${FUNC_STEM}/g" "${CLAUDE_DIR}/CLAUDE.md"
+    sed "s/\\\$functionName/${FUNC_STEM}/g" "${CLAUDE_DIR}/AGENTS.md"
     echo
     sed "s/\\\$functionName/${FUNC_STEM}/g" "${CLAUDE_DIR}/MATCH_LOOP.md"
 } >"$created_dir/CLAUDE.md"
