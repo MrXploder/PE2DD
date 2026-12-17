@@ -1,0 +1,43 @@
+[general]
+experimental = true
+
+[video]
+scale = 8
+hd_fonts = true
+
+[mods]
+enabled = true
+
+[input]
+controller = "auto"
+vibration = true
+menu_button = "start_select"
+movement = "modern"
+
+[input.gamepad]
+up = "DPadUp"
+down = "DPadDown"
+left = "DPadLeft"
+right = "DPadRight"
+cross = "South"
+circle = "East"
+square = "West"
+triangle = "North"
+start = "Start"
+select = "Select"
+l1 = "LeftTrigger"
+r1 = "RightTrigger"
+l2 = "LeftTrigger2"
+r2 = "RightTrigger2"
+l3 = "LeftThumb"
+r3 = "RightThumb"
+
+[gameplay]
+fast_camera_changes = true
+fast_doors = true
+bigger_inventory = true
+save_anywhere = true
+instant_text = true
+
+[cheats]
+infinite_mp = true

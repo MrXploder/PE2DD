@@ -1,0 +1,8 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Parasite Eve II (PE2DD 4x)
+Exec="/home/deck/QuackedGames/PE2DD/jugar.sh"
+Icon=applications-games
+Terminal=false
+Categories=Game;
