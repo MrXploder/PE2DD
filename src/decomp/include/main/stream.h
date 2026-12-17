@@ -223,6 +223,8 @@ extern s32 streamPollMoviePlayback(u16 sectorIsAbsolute, s32 sectorOffset);
 /// Mods' movies (the host's mods/movies.rs): the frame limit of the movie
 /// about to stream, which tells apart movies whose first frames are the same.
 void pc_movie_frames(u32 frameLimit);
+/// Present a restored staged texture directly into the draw buffer when available.
+s32 pc_movie_present_staged(s32 sourceX, s32 sourceY, s32 destX, s32 destY, s32 width, s32 height, u32 frame);
 #endif
 
 #endif // MAIN_STREAM_H

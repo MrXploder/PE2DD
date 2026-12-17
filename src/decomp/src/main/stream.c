@@ -1132,7 +1132,13 @@ void streamPresentMovieFrame(void)
             } else {
                 drawBufferY = gDisplayState.drawBuffer != 0 ? DISPLAY_BUFFER_STRIDE_ROWS : 0;
             }
-            MoveImage(&presentRect, _gStreamMovieVramX, drawBufferY + _gStreamMovieVramY);
+#ifdef PC_PORT
+            if (!pc_movie_present_staged(presentRect.x, presentRect.y, _gStreamMovieVramX, drawBufferY + _gStreamMovieVramY,
+                                         presentRect.w, presentRect.h, queue->movieFrame))
+#endif
+            {
+                MoveImage(&presentRect, _gStreamMovieVramX, drawBufferY + _gStreamMovieVramY);
+            }
         }
     }
 }

@@ -213,12 +213,16 @@ pub extern "C" fn pcrt_StGetNext(addr: *mut u32, header: *mut u32) -> u32 {
             *addr = base + f.data_off;
             *header = header_base + f.header_slot * HEADER;
         }
-        Some((f.number, base + f.data_off, f.len, f.place))
+        Some((f.number, base + f.data_off, f.len, f.place, header_base + f.header_slot * HEADER))
     });
-    let Some((number, data, len, place)) = taken else { return 1 };
+    let Some((number, data, len, place, header)) = taken else { return 1 };
     // SAFETY: the frame's data, in the ring in PSX RAM.
     let data = unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) };
-    crate::mods::movies::frame(number, data, place);
+    // The STR header contains the native dimensions, before MDEC uploads it.
+    let header = unsafe { std::slice::from_raw_parts(header as *const u8, HEADER as usize) };
+    let width = u16::from_le_bytes([header[16], header[17]]);
+    let height = u16::from_le_bytes([header[18], header[19]]);
+    crate::mods::movies::frame(number, data, place, (u32::from(width), u32::from(height)));
     0
 }
 

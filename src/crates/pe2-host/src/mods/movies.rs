@@ -35,6 +35,24 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Write the movie trace to a dedicated file even if Steam/Proton detached
+/// the console. Keep writes separate from the game's stderr pipe.
+pub fn diagnostic(args: std::fmt::Arguments<'_>) {
+    if !crate::runtime::trace("movies") {
+        return;
+    }
+    use std::io::Write;
+    static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    let began = BEGAN.get_or_init(Instant::now);
+    let log = LOG.get_or_init(|| {
+        Mutex::new(std::fs::File::create(crate::paths::user_file("movies-diagnostic.log")).ok())
+    });
+    if let Some(file) = log.lock().unwrap().as_mut() {
+        let _ = writeln!(file, "{:>10} ms {args}", began.elapsed().as_millis());
+    }
+}
+
 /// The game's movies play at 15 frames a second, a few at 30: which, is
 /// told by how fast frames come.
 const GAME_FPS: f64 = 15.0;
@@ -61,8 +79,8 @@ const BACKDROP_NEAR: u32 = 8;
 /// A bounded wait for the replacement of a newly requested backdrop frame.
 const BACKDROP_WAIT: Duration = Duration::from_millis(250);
 /// Keep the requested and following pictures ready before the next movement.
-const BACKDROP_AHEAD: u32 = 3;
-const BACKDROP_CACHE: usize = 8;
+const BACKDROP_AHEAD: u32 = 4;
+const BACKDROP_CACHE: usize = 12;
 
 /// A picture of a mod's movie: 0RGB pixels, row by row.
 pub struct Picture {
@@ -98,17 +116,16 @@ struct Playing {
     path: PathBuf,
     /// When the game draws it as a room's backdrop (`backdrop_playing`).
     backdrop: Option<Backdrop>,
+    paired_backdrop: bool,
     /// Pictures carried over when a declared reverse pair changes direction.
     backdrop_seed: Option<BackdropReady>,
 }
 
-/// What the game asks of a room's backdrop movie: a frame (from 0), at the
-/// size the card shows it.
+/// The frame (from 0) the game asks of a room's backdrop movie. The decoder
+/// retains the movie's native restored resolution; the card scales it.
 #[derive(Clone, Copy, PartialEq)]
 struct Wanted {
     frame: u32,
-    width: u32,
-    height: u32,
 }
 
 /// A mod's movie the game draws as a room's backdrop (15-bit, under the
@@ -133,12 +150,17 @@ struct BackdropReady {
 impl BackdropReady {
     fn picture(&self, wanted: Wanted, near: bool) -> Option<Made> {
         self.made.iter()
-            .filter(|(frame, picture)| {
+            .filter(|(frame, _)| {
                 let distance = frame.abs_diff(wanted.frame);
-                (distance == 0 || (near && distance <= BACKDROP_NEAR))
-                    && (picture.width, picture.height) == (wanted.width, wanted.height)
+                distance == 0 || (near && distance <= BACKDROP_NEAR)
             })
-            .min_by_key(|(frame, _)| (*frame > wanted.frame, frame.abs_diff(wanted.frame)))
+            .min_by_key(|(frame, _)| (frame.abs_diff(wanted.frame), *frame > wanted.frame))
+            .map(|(frame, picture)| (*frame, picture.clone()))
+    }
+
+    fn closest(&self, wanted: Wanted) -> Option<Made> {
+        self.made.iter()
+            .min_by_key(|(frame, _)| frame.abs_diff(wanted.frame))
             .map(|(frame, picture)| (*frame, picture.clone()))
     }
 
@@ -170,6 +192,18 @@ fn reverse_pair_count(first: &PathBuf, second: &PathBuf) -> Option<u32> {
         }
     }
     None
+}
+
+/// Declared reverse sequences are known to be room backdrops before MDEC starts.
+fn is_paired_backdrop(path: &PathBuf) -> bool {
+    let Some(dir) = path.parent() else { return false };
+    let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else { return false };
+    let Ok(pairs) = std::fs::read_to_string(dir.join("reverse-pairs.tsv")) else { return false };
+    pairs.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(a), Some(b), Some(count)) = (fields.next(), fields.next(), fields.next()) else { return false };
+        (stem == a || stem == b) && count.parse::<u32>().is_ok_and(|n| n > 0) && fields.next().is_none()
+    })
 }
 
 fn backdrop_seed(previous: &Playing, next_path: &PathBuf) -> Option<BackdropReady> {
@@ -240,6 +274,7 @@ pub fn new_backdrop_frame() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn pc_movie_frames(frame_limit: u32) {
     FRAMES.store(frame_limit, Ordering::Relaxed);
+    diagnostic(format_args!("stream frame limit={frame_limit}"));
 }
 
 /// A movie's file name (without its extension): its hash, and its frame
@@ -283,6 +318,12 @@ fn index() -> &'static HashMap<(u64, Option<u32>), PathBuf> {
         if !out.is_empty() {
             eprintln!("pe2: mods: {} movies", out.len());
         }
+        diagnostic(format_args!("movie index {} files, scale {}", out.len(), crate::runtime::gpu::scale()));
+        for ((hash, frames), path) in &out {
+            if is_paired_backdrop(path) {
+                diagnostic(format_args!("paired file {}: {}", movie_name(*hash, *frames), path.display()));
+            }
+        }
         out
     })
 }
@@ -306,7 +347,7 @@ pub fn start_discs(discs: &[PathBuf]) {
     }
     let discs = discs.to_vec();
     std::thread::spawn(move || {
-        let listed = discs
+        let listed: Vec<Vec<Listed>> = discs
             .iter()
             .map(|image| {
                 let mut disc = match crate::disc::open(image) {
@@ -331,6 +372,14 @@ pub fn start_discs(discs: &[PathBuf]) {
                 out
             })
             .collect();
+        for (disc, movies) in listed.iter().enumerate() {
+            diagnostic(format_args!("disc {disc}: {} movies indexed", movies.len()));
+            for (lba, (hash, frames)) in movies {
+                if mod_file(*hash, *frames).is_some_and(is_paired_backdrop) {
+                    diagnostic(format_args!("paired disc entry disc={disc} lba={lba} movie={}", movie_name(*hash, Some(*frames))));
+                }
+            }
+        }
         let _ = ON_DISCS.set(listed);
     });
 }
@@ -346,13 +395,18 @@ fn movie_at(place: (usize, u32)) -> Option<&'static (u64, u32)> {
 /// The game took frame `number` of the movie streaming, `data` (its
 /// sectors' payload) to decode; its first sector was sector `place.1` of
 /// disc `place.0`.
-pub fn frame(number: u32, data: &[u8], place: (usize, u32)) {
+pub fn frame(number: u32, data: &[u8], place: (usize, u32), dimensions: (u32, u32)) {
     if index().is_empty() {
         return;
     }
     TAKEN.store(true, Ordering::Relaxed);
     let mut s = state().lock().unwrap();
     let now = Instant::now();
+    if crate::runtime::trace("movies") {
+        let listed = movie_at(place).map(|(hash, count)| movie_name(*hash, Some(*count)));
+        let current = s.playing.as_ref().map(|p| (format!("{:016x}", p.hash), p.number));
+        diagnostic(format_args!("stream frame={number} disc={} lba={} native={}x{} listed={listed:?} current={current:?}", place.0, place.1, dimensions.0, dimensions.1));
+    }
     if number == 1 {
         let hash = super::fnv1a(data.iter().copied());
         let frames = FRAMES.swap(0, Ordering::Relaxed);
@@ -361,9 +415,10 @@ pub fn frame(number: u32, data: &[u8], place: (usize, u32)) {
         if crate::runtime::trace("movies") {
             eprintln!("[movies] movie {} begins", movie_name(hash, Some(frames)));
         }
+        diagnostic(format_args!("stream begins {} replacement={}", movie_name(hash, Some(frames)), mod_file(hash, frames).is_some()));
         if let Some(path) = mod_file(hash, frames) {
             let seed = previous.as_ref().and_then(|p| backdrop_seed(p, path));
-            s.playing = start(hash, path.clone(), 1, seed);
+            s.playing = start(hash, path.clone(), 1, seed, dimensions);
         }
         return;
     }
@@ -375,9 +430,10 @@ pub fn frame(number: u32, data: &[u8], place: (usize, u32)) {
             if crate::runtime::trace("movies") {
                 eprintln!("[movies] movie {} taken up at frame {number}", movie_name(hash, Some(frames)));
             }
+            diagnostic(format_args!("stream seek {} frame={number} replacement={}", movie_name(hash, Some(frames)), path.is_some()));
             s.playing = path.and_then(|path| {
                 let seed = previous.as_ref().and_then(|p| backdrop_seed(p, path));
-                start(hash, path.clone(), number, seed)
+                start(hash, path.clone(), number, seed, dimensions)
             });
             return;
         }
@@ -412,11 +468,12 @@ pub fn frame(number: u32, data: &[u8], place: (usize, u32)) {
 
 /// Starts playing a mod's movie at frame `first`: its pictures and sound
 /// decoded on threads of their own.
-fn start(hash: u64, path: PathBuf, first: u32, backdrop_seed: Option<BackdropReady>) -> Option<Playing> {
+fn start(hash: u64, path: PathBuf, first: u32, backdrop_seed: Option<BackdropReady>, dimensions: (u32, u32)) -> Option<Playing> {
     let (send, pictures) = sync_channel(AHEAD);
     let stop = Arc::new(AtomicBool::new(false));
     let sound = Arc::new(Mutex::new(Sound::default()));
-    {
+    let paired_backdrop = is_paired_backdrop(&path);
+    if !paired_backdrop {
         let (path, stop) = (path.clone(), stop.clone());
         std::thread::spawn(move || {
             if let Err(e) = decode_video(&path, &send, &stop) {
@@ -433,9 +490,10 @@ fn start(hash: u64, path: PathBuf, first: u32, backdrop_seed: Option<BackdropRea
             }
         });
     }
+    diagnostic(format_args!("start {hash:016x} frame={first} paired={paired_backdrop} seed={} path={}", backdrop_seed.as_ref().map_or(0, |seed| seed.made.len()), path.display()));
     eprintln!("pe2: mods: movie {hash:016x} from {}", path.display());
     let now = Instant::now();
-    Some(Playing {
+    let mut playing = Playing {
         hash,
         number: first,
         at: now,
@@ -451,8 +509,16 @@ fn start(hash: u64, path: PathBuf, first: u32, backdrop_seed: Option<BackdropRea
         fps: GAME_FPS,
         path,
         backdrop: None,
+        paired_backdrop,
         backdrop_seed,
-    })
+    };
+    if paired_backdrop && dimensions.0 > 0 && dimensions.1 > 0 {
+        // The declared room movie starts decoding as soon as the stream hands
+        // out the frame, rather than waiting for the first GPU column.
+        let wanted = Wanted { frame: first.saturating_sub(1) };
+        begin_backdrop(&mut playing, Some(wanted));
+    }
+    Some(playing)
 }
 
 /// The picture to show now, while a mod's movie plays (else None).
@@ -474,6 +540,13 @@ pub fn picture() -> Option<Arc<Picture>> {
     p.shown.clone()
 }
 
+/// Whether the current stream still owns the frame being presented again.
+pub fn backdrop_matches(hash: u64, number: u32) -> bool {
+    state().lock().unwrap().playing.as_ref().is_some_and(|p| {
+        p.backdrop.is_some() && (p.hash, p.number) == (hash, number)
+    })
+}
+
 /// While a mod's movie plays as a room's backdrop: its hash, the game's
 /// frame number and its size. Allow the decoder to open the track before
 /// the game draws the first column, without waiting indefinitely on errors.
@@ -481,20 +554,7 @@ pub fn backdrop_playing(wait: bool) -> Option<(u64, u32, (usize, usize))> {
     let mut s = state().lock().unwrap();
     let p = s.playing.as_mut()?;
     if p.backdrop.is_none() {
-        let backdrop = Backdrop {
-            wanted: Arc::new((Mutex::new(None), Condvar::new())),
-            ready: Arc::new((Mutex::new(p.backdrop_seed.take().unwrap_or_default()), Condvar::new())),
-        };
-        let (path, stop, shared) = (p.path.clone(), p.stop.clone(), backdrop.clone());
-        std::thread::spawn(move || {
-            if let Err(e) = decode_backdrop(&path, &shared, &stop) {
-                eprintln!("pe2: mods: {}: {e}", path.display());
-                let (ready, changed) = &*shared.ready;
-                ready.lock().unwrap().failed = true;
-                changed.notify_all();
-            }
-        });
-        p.backdrop = Some(backdrop);
+        begin_backdrop(p, None);
     }
     let (ready, changed) = &*p.backdrop.as_ref()?.ready;
     let mut ready = ready.lock().unwrap();
@@ -506,14 +566,32 @@ pub fn backdrop_playing(wait: bool) -> Option<(u64, u32, (usize, usize))> {
     Some((p.hash, p.number, ready.size?))
 }
 
+fn begin_backdrop(p: &mut Playing, wanted: Option<Wanted>) {
+    let backdrop = Backdrop {
+        wanted: Arc::new((Mutex::new(wanted), Condvar::new())),
+        ready: Arc::new((Mutex::new(p.backdrop_seed.take().unwrap_or_default()), Condvar::new())),
+    };
+    let (path, stop, shared) = (p.path.clone(), p.stop.clone(), backdrop.clone());
+    std::thread::spawn(move || {
+        if let Err(e) = decode_backdrop(&path, &shared, &stop) {
+            eprintln!("pe2: mods: {}: {e}", path.display());
+            diagnostic(format_args!("backdrop decode failed {}: {e}", path.display()));
+            let (ready, changed) = &*shared.ready;
+            ready.lock().unwrap().failed = true;
+            changed.notify_all();
+        }
+    });
+    p.backdrop = Some(backdrop);
+}
+
 /// Request the frame the game is about to load. At the first column wait
 /// briefly only if no nearby HD replacement is cached. Use the cached
 /// picture immediately, then update it on a later blank if necessary.
-pub fn backdrop_picture(width: u32, height: u32, wait: bool) -> Option<Made> {
+pub fn backdrop_picture(wait: bool) -> Option<Made> {
     let s = state().lock().unwrap();
     let p = s.playing.as_ref()?;
     let b = p.backdrop.as_ref()?;
-    let wanted = Wanted { frame: p.number.saturating_sub(1), width, height };
+    let wanted = Wanted { frame: p.number.saturating_sub(1) };
     let (asked, ring) = &*b.wanted;
     let mut request = asked.lock().unwrap();
     let new_request = *request != Some(wanted);
@@ -524,12 +602,19 @@ pub fn backdrop_picture(width: u32, height: u32, wait: bool) -> Option<Made> {
     drop(request);
     let (ready, changed) = &*b.ready;
     let mut ready = ready.lock().unwrap();
-    if wait && !ready.failed && ready.picture(wanted, true).is_none() {
+    if wait && !ready.failed && ready.picture(wanted, true).is_none()
+        && (!p.paired_backdrop || ready.closest(wanted).is_none())
+    {
         ready = changed.wait_timeout_while(ready, BACKDROP_WAIT, |r| {
             !r.failed && r.picture(wanted, true).is_none()
+                && (!p.paired_backdrop || r.closest(wanted).is_none())
         }).unwrap().0;
     }
-    ready.picture(wanted, wait)
+    ready.picture(wanted, wait).or_else(|| {
+        // Keep showing the nearest restored frame when the decoder is late.
+        // A slow seek must not put an original column back on screen.
+        if wait && p.paired_backdrop { ready.closest(wanted) } else { None }
+    })
 }
 
 /// Once a vertical blank, `movie` when the game shows 24-bit pictures: a
@@ -539,7 +624,9 @@ pub fn tick(movie: bool) {
     let mut s = state().lock().unwrap();
     let Some(p) = s.playing.as_mut() else { return };
     p.shown_24bit |= movie;
-    let stalled = p.at.elapsed() > ENDED;
+    // A room movie is deliberately paused when the player stops walking.
+    // Keep its decoder and cached pictures alive until another stream starts.
+    let stalled = !p.paired_backdrop && p.at.elapsed() > ENDED;
     if (p.shown_24bit && !movie) || stalled {
         p.stop.store(true, Ordering::Relaxed);
         if stalled {
@@ -943,51 +1030,6 @@ fn rgb_of(yuv: &openh264::decoder::DecodedYUV) -> (usize, usize, Vec<u8>) {
     (width, height, rgb)
 }
 
-/// `rgb` (`from` pixels) made `to` pixels, as RGBA: bilinear, in fixed
-/// point, its rows shared between threads (a backdrop picture each frame).
-fn scale_rgb(rgb: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
-    let ((sw, sh), (dw, dh)) = (from, to);
-    let mut out = vec![255u8; dw * dh * 4];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
-    }
-    // each output column or row: the source one before it and its weight
-    // (of 256) on the one after
-    let taps = |src: usize, dst: usize| -> Vec<(usize, u32)> {
-        (0..dst)
-            .map(|d| {
-                let at = ((d as f64 + 0.5) * src as f64 / dst as f64 - 0.5).clamp(0.0, (src - 1) as f64);
-                (at as usize, ((at - at.floor()) * 256.0) as u32)
-            })
-            .collect()
-    };
-    let (xs, ys) = (taps(sw, dw), taps(sh, dh));
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    let rows = dh.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, chunk) in out.chunks_mut(rows * dw * 4).enumerate() {
-            let (xs, ys) = (&xs, &ys);
-            scope.spawn(move || {
-                for (r, line) in chunk.chunks_mut(dw * 4).enumerate() {
-                    let (y0, fy) = ys[band * rows + r];
-                    let y1 = (y0 + 1).min(sh - 1);
-                    let (a, b) = (&rgb[y0 * sw * 3..][..sw * 3], &rgb[y1 * sw * 3..][..sw * 3]);
-                    for (x, px) in line.chunks_mut(4).enumerate() {
-                        let (x0, fx) = xs[x];
-                        let x1 = (x0 + 1).min(sw - 1);
-                        for c in 0..3 {
-                            let top = u32::from(a[x0 * 3 + c]) * (256 - fx) + u32::from(a[x1 * 3 + c]) * fx;
-                            let bottom = u32::from(b[x0 * 3 + c]) * (256 - fx) + u32::from(b[x1 * 3 + c]) * fx;
-                            px[c] = ((top * (256 - fy) + bottom * fy + (1 << 15)) >> 16) as u8;
-                        }
-                    }
-                }
-            });
-        }
-    });
-    out
-}
-
 fn decode_error(i: u32, e: impl std::fmt::Display) -> String {
     format!("frame {i}: {e} (B-frames are not supported: encode with -bf 0)")
 }
@@ -1051,7 +1093,7 @@ fn decode_backdrop(path: &PathBuf, backdrop: &Backdrop, stop: &AtomicBool) -> Re
             if stop.load(Ordering::Relaxed) || *backdrop.wanted.0.lock().unwrap() != Some(w) {
                 break;
             }
-            let next = Wanted { frame: target - 1, ..w };
+            let next = Wanted { frame: target - 1 };
             if ready.lock().unwrap().picture(next, false).is_some() {
                 continue;
             }
@@ -1076,11 +1118,15 @@ fn decode_backdrop(path: &PathBuf, backdrop: &Backdrop, stop: &AtomicBool) -> Re
                 nal.clear();
                 at = i;
                 if let (true, Some(yuv)) = (i == target, decoded) {
-                    let (width, height, rgb) = rgb_of(&yuv);
-                    let rgba = scale_rgb(&rgb, (width, height), (w.width as usize, w.height as usize));
-                    let picture = super::Picture { width: w.width, height: w.height, rgba };
+                    let decoded_at = Instant::now();
+                    use openh264::formats::YUVSource;
+                    let (width, height) = yuv.dimensions();
+                    let mut rgba = vec![0u8; width * height * 4];
+                    yuv.write_rgba8(&mut rgba);
+                    let picture = super::Picture { width: width as u32, height: height as u32, rgba };
                     ready.lock().unwrap().insert(target - 1, Arc::new(picture));
                     changed.notify_all();
+                    diagnostic(format_args!("decoded {} frame={target} size={}x{} convert={}ms", path.file_name().unwrap_or_default().to_string_lossy(), width, height, decoded_at.elapsed().as_millis()));
                 }
             }
         }

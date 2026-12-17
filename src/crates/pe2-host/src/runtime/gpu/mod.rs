@@ -87,6 +87,9 @@ pub struct Gpu {
     /// The movie frame whose 16-texel columns the game is loading, while a
     /// mod's movie plays as a room's backdrop (`movie_backdrop`).
     movie_columns: Option<MovieColumns>,
+    /// Last restored movie picture uploaded to a staging rectangle. Texture
+    /// movies present the staging buffer repeatedly with MoveImage.
+    staged_movie: Option<StagedMovie>,
     /// A screen image the game loads in 16-texel columns, no movie playing
     /// (a room's picture it decodes itself, as the close view of a drinks
     /// machine): where it goes, its height and where its next column goes
@@ -109,6 +112,15 @@ struct MovieColumns {
     replaced: bool,
     /// A nearby mod picture is visible until the exact frame arrives.
     awaiting_exact: bool,
+    /// Original first column: recognises a repeated presentation from RAM.
+    first_column_hash: u64,
+}
+
+struct StagedMovie {
+    rect: (i32, i32, i32, i32),
+    hash: u64,
+    frame: u32,
+    picture: std::sync::Arc<crate::mods::Picture>,
 }
 
 /// A screen image a mod's picture replaced: where it went, its hash and
@@ -278,6 +290,7 @@ pub fn start() {
         shown: Vec::new(),
         awaiting: Vec::new(),
         movie_columns: None,
+        staged_movie: None,
         screen_columns: None,
         read_back: Vec::new(),
         negatives: Vec::new(),
@@ -1046,9 +1059,30 @@ fn movie_backdrop(g: &mut Gpu, x0: i32, y0: i32, w: i32, h: i32, pixels: &[u16])
     }
     // (the frame taken counted off even while the movie's size is not known)
     let new_frame = crate::mods::movies::new_backdrop_frame();
-    let movie = crate::mods::movies::backdrop_playing(new_frame).filter(|_| new_frame);
+    // Texture movies are presented more than once, even when MDEC has not
+    // supplied a new frame. The same first column at the same VRAM origin
+    // is a repeat of the native frame whose other columns we suppressed.
+    if !new_frame
+        && let Some(c) = g.movie_columns.as_mut()
+        && (c.x, c.y, c.height) == (x0, y0, h)
+        && c.replaced
+        && c.first_column_hash == crate::mods::screen_hash(w, h, pixels)
+        && crate::mods::movies::backdrop_matches(c.hash, c.number)
+    {
+        c.next = x0 + w;
+        crate::mods::movies::diagnostic(format_args!("GPU repeat {:016x} frame={} at ({x0},{y0})", c.hash, c.number));
+        return true;
+    }
+    let movie = new_frame.then(|| crate::mods::movies::backdrop_playing(true)).flatten();
+    if new_frame {
+        crate::mods::movies::diagnostic(format_args!("GPU first column at ({x0},{y0}) {w}x{h} movie={movie:?}"));
+    }
     let Some((hash, number, (pw, ph))) = movie else {
-        g.movie_columns = None;
+        // Unrelated column transfers do not discard a completed movie
+        // presentation. Its original first-column hash guards later repeats.
+        if new_frame {
+            g.movie_columns = None;
+        }
         g.screen_columns = match g.screen_columns {
             Some((x, y, height, next)) if (y, height, next) == (y0, h, x0) => Some((x, y, height, next + w)),
             _ => Some((x0, y0, h, x0 + w)),
@@ -1075,6 +1109,7 @@ fn movie_backdrop(g: &mut Gpu, x0: i32, y0: i32, w: i32, h: i32, pixels: &[u16])
         next: x0 + w,
         replaced: false,
         awaiting_exact: false,
+        first_column_hash: crate::mods::screen_hash(w, h, pixels),
     });
     place_movie_backdrop(g, true)
 }
@@ -1118,16 +1153,20 @@ fn place_movie_backdrop(g: &mut Gpu, wait: bool) -> bool {
     if (hash, number) != (c.hash, c.number) {
         return false;
     }
-    let s = g.hw.scale as u32;
-    let Some((frame, picture)) = crate::mods::movies::backdrop_picture(c.width as u32 * s, c.height as u32 * s, wait) else {
+    let Some((frame, picture)) = crate::mods::movies::backdrop_picture(wait) else {
         vtrace(format_args!("movie {hash:016x} frame {number}: no picture ready, the game's shows"));
+        if wait {
+            crate::mods::movies::diagnostic(format_args!("GPU original {hash:016x} frame={number} at ({},{}) {}x{} no replacement ready", c.x, c.y, c.width, c.height));
+        }
         return false;
     };
     vtrace(format_args!(
         "movie {hash:016x} frame {number}: its picture of frame {frame} at ({},{}) {}x{}",
         c.x, c.y, c.width, c.height
     ));
-    g.hw.upload_picture(&g.vram, c.x, c.y, c.width, c.height, hash ^ u64::from(frame).rotate_left(32), &picture);
+    crate::mods::movies::diagnostic(format_args!("GPU restored {hash:016x} requested={number} shown={} at ({},{}) {}x{} first_column={wait}", frame + 1, c.x, c.y, c.width, c.height));
+    g.hw.upload_movie_picture(&g.vram, c.x, c.y, c.width, c.height, hash ^ u64::from(frame).rotate_left(32), &picture);
+    g.staged_movie = Some(StagedMovie { rect: (c.x, c.y, c.width, c.height), hash, frame, picture });
     g.movie_columns = Some(MovieColumns { replaced: true, awaiting_exact: frame != number.saturating_sub(1), ..c });
     true
 }
@@ -1348,6 +1387,38 @@ const KEPT_SCREEN: (i32, i32) = (256, 192);
 #[unsafe(no_mangle)]
 pub extern "C" fn pcrt_StoreImage2(rect: *const Rect, p: *mut u16) -> i32 {
     pcrt_StoreImage(rect, p)
+}
+
+/// Presents a texture movie from its staging area without relying on a copy
+/// of that area on the card. The game still sees the original VRAM pixels;
+/// the draw buffer explicitly receives the restored picture before actors
+/// and dialogue are drawn, including repeated frames while stopped.
+#[unsafe(no_mangle)]
+pub extern "C" fn pc_movie_present_staged(sx: i32, sy: i32, dx: i32, dy: i32, w: i32, h: i32, frame: u32) -> i32 {
+    let _guard = irq::guard();
+    with_gpu(|g| {
+        let Some(staged) = g.staged_movie.as_ref().filter(|movie| movie.rect == (sx, sy, w, h)) else { return 0 };
+        if !g.movie_columns.is_some_and(|c| c.hash == staged.hash && c.replaced) {
+            crate::mods::movies::diagnostic(format_args!("GPU staged original requested={frame} rect=({sx},{sy}) {w}x{h}"));
+            return 0;
+        }
+        let hash = staged.hash;
+        let shown = staged.frame;
+        let picture = staged.picture.clone();
+        g.pre(dx, dy, w, h);
+        g.vram.copy(sx, sy, dx, dy, w, h, &DrawState::default());
+        g.post(dx, dy, w, h);
+        g.hw.upload_movie_picture(&g.vram, dx, dy, w, h, hash ^ u64::from(shown).rotate_left(32), &picture);
+        let vram = &g.vram;
+        let pixels = (g.interp.is_some() && w * h >= BACKDROP_PIXELS).then(|| {
+            let mut pixels = vec![0; (w * h) as usize];
+            vram.read_rect(dx, dy, w, h, &mut pixels);
+            pixels
+        });
+        g.note_backdrop(w, h, || pixels.unwrap_or_default());
+        crate::mods::movies::diagnostic(format_args!("GPU staged restored {hash:016x} requested={frame} shown={} destination=({dx},{dy})", shown + 1));
+        1
+    })
 }
 
 #[unsafe(no_mangle)]

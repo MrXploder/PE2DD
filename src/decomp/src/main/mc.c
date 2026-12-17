@@ -2728,7 +2728,16 @@ static inline s32 _mcVerifySavePreviewChecksum(const McSavePreview* preview)
     s32       byteIndex;
 
     sum = 0;
+#ifdef PC_PORT
+    // A pause-menu save can precede the first telephone. Its place label
+    // is the existing "Where am I?" (zero), and the spare byte marks a
+    // save-anywhere record with its room's display resource variant.
+    if (!(preview->savePoint == 0 && (preview->location.unknown_6[0] & 0xF0) == 0xA0 &&
+          (preview->location.unknown_6[0] & 0x0F) != 0) &&
+        (u32)(preview->savePoint - 1) >= (u32)MEMORY_CARD_SAVE_POINT_COUNT) {
+#else
     if ((u32)(preview->savePoint - 1) >= (u32)MEMORY_CARD_SAVE_POINT_COUNT) {
+#endif
         return 0;
     }
     // The serialized checksum spans fields and retained bytes beyond the location cell.

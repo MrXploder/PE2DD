@@ -738,6 +738,7 @@ pub struct Hw {
     /// when each was last used (the least recent go beyond PICTURES_KEPT).
     pictures: std::collections::HashMap<u64, (wgpu::Texture, u64)>,
     pictures_used: u64,
+    movie_blitter: Option<wgpu::util::TextureBlitter>,
     /// The native VRAM copy as the last frame left it, and the copy frames
     /// are drawn again with (rebuilt from it flush by flush), with its bind
     /// group.
@@ -917,6 +918,7 @@ impl Hw {
             before: None,
             pictures: std::collections::HashMap::new(),
             pictures_used: 0,
+            movie_blitter: None,
             vram_before: None,
             vram_replay: None,
             dirty: Areas(vec![Area::new(0, 0, VRAM_WIDTH as i32, VRAM_HEIGHT as i32)]),
@@ -1703,12 +1705,77 @@ impl Hw {
         self.finer(x, y, w, h);
         if !self.pictures.contains_key(&hash) {
             let texture = self.picture_texture(pw, ph);
+            let resized;
+            let rgba = if (picture.width, picture.height) == (pw, ph) {
+                &picture.rgba
+            } else {
+                resized = crate::mods::resize(picture, pw, ph);
+                &resized
+            };
             self.gfx.queue.write_texture(
                 texture.as_image_copy(),
-                &crate::mods::resize(picture, pw, ph),
+                rgba,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pw * 4), rows_per_image: Some(ph) },
                 wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
+            self.keep_picture(hash, texture);
+        }
+        self.show_picture(hash, px, py);
+    }
+
+    /// A video frame is decoded at the restored file's resolution. Scale it
+    /// on the card once, avoiding a large CPU resize and upload every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_movie_picture(
+        &mut self,
+        vram: &Vram,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        hash: u64,
+        picture: &crate::mods::Picture,
+    ) {
+        let Some((px, py, pw, ph)) = self.screen_rect(x, y, w, h) else { return };
+        if self.too_much() {
+            self.flush(vram);
+        }
+        self.finer(x, y, w, h);
+        self.snapped.remove_hits(Area::new(x, y, w, h));
+        if !self.pictures.contains_key(&hash) {
+            let texture = self.picture_texture(pw, ph);
+            if (picture.width, picture.height) == (pw, ph) {
+                self.gfx.queue.write_texture(
+                    texture.as_image_copy(), &picture.rgba,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pw * 4), rows_per_image: Some(ph) },
+                    texture.size(),
+                );
+            } else {
+                let device = &self.gfx.device;
+                let source = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("movie frame"),
+                    size: wgpu::Extent3d { width: picture.width, height: picture.height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                self.gfx.queue.write_texture(
+                    source.as_image_copy(), &picture.rgba,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(picture.width * 4), rows_per_image: Some(picture.height) },
+                    source.size(),
+                );
+                let blitter = self.movie_blitter.get_or_insert_with(|| {
+                    wgpu::util::TextureBlitterBuilder::new(device, wgpu::TextureFormat::Rgba8Unorm)
+                        .sample_type(wgpu::FilterMode::Linear)
+                        .build()
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("movie scale") });
+                blitter.copy(device, &mut encoder, &source.create_view(&Default::default()), &texture.create_view(&Default::default()));
+                self.gfx.queue.submit([encoder.finish()]);
+            }
             self.keep_picture(hash, texture);
         }
         self.show_picture(hash, px, py);
@@ -1823,7 +1890,7 @@ impl Hw {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         })
     }
