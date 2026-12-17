@@ -11,3 +11,6 @@
 # Remastered game resources, stored locally
 /datos/mods/**/*.png
 /datos/mods/**/*.mp4
+
+# Python runtime cache
+__pycache__/

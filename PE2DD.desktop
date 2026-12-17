@@ -1,8 +1,8 @@
 #!/usr/bin/env xdg-open
 [Desktop Entry]
 Type=Application
-Name=Parasite Eve II (PE2DD 4x)
-Exec="/home/deck/QuackedGames/PE2DD/jugar.sh"
+Name=Parasite Eve II (PE2DD 8×)
+Exec=bash -c "exec \\"\\$(dirname \\"\\$1\\")/jugar.sh\\"" pe2dd %k
 Icon=applications-games
 Terminal=false
 Categories=Game;
