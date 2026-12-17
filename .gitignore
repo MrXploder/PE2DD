@@ -1,0 +1,13 @@
+# Local game installation and generated files
+/discos/
+/proton/
+/datos/memcards/
+/datos/*.log
+/juego.log
+/.pe2dd-git-migration/
+/backups/
+/dumps/
+
+# Remastered game resources, stored locally
+/datos/mods/**/*.png
+/datos/mods/**/*.mp4
